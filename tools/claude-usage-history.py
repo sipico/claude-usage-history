@@ -19,6 +19,9 @@ started with. That is a bookmark: reading also goes on before that message, whil
 rest of the turn is still being read. So a log is read in many places at once, by
 "readers". A reader stops where another one has been.
 
+The logs of sessions that ran this tool are full of the pages that it read, as status
+lines. Of a session with such large pages the status lines are left out.
+
 A page does not say which hook it came from. What is on it carries an internal
 session number, but a page can be empty, and the number of a session is not known
 before its first page. So each call has unclear pages of at most one session.
@@ -51,9 +54,12 @@ LISTERS = 5  # the first tools also list the sessions, see the second matcher
 REPLY = Path("/tmp/claude-usage-reply.json")  # what the model sees
 
 # How the reading works. The values were measured, and there is no need to change them.
+LARGE = 200_000  # characters on a page that is too large to read like this
+LINES = ["system", "result"]  # what to read with the figures and results, by size
 ROUND = 300  # seconds that a round of calls can take, at most half the timeout in .mcp.json
 WAIT = 20  # seconds to wait for the pages of a call
-TRIES = 7  # calls in a row with a failure before giving up
+TRIES = 7  # unexplained failures before giving up on a session, with more time between them
+PATIENCE = 8  # times in a row to wait for room under the hourly limit, longer every time
 
 # How the files look.
 HEADER = "time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset\n"
@@ -70,9 +76,24 @@ class Session:
         self.lasted = (datetime.fromisoformat(row["updated_at"][:19])
                        - datetime.fromisoformat(self.created[:19]))
         self.numbers = set()  # the internal numbers in its pages: it gets a new one now and then
+        self.restarts = 0  # times that its pages were mixed up with another log
         self.seen, self.marks = set(), set()  # events and bookmarks that were found
+        self.failed = ""  # why pages are missing
+        self.collects = False  # a run of this tool, read only in part
+        self.spoiled = 0  # calls in a row in which one of its pages failed
+        self.lines = 0  # what else to read, see LINES
         self.readers = [Reader(self)]
         self.track = []  # how far back each call got, to estimate what is left
+
+    def restart(self):
+        """Read the log again from the end, after a page of another log."""
+        self.numbers, self.seen, self.marks = set(), set(), set()
+        for reader in self.readers:
+            reader.done = True
+        self.readers = [Reader(self)]
+        self.restarts += 1
+        if self.restarts > TRIES:
+            self.readers[0].done, self.failed = True, "unread, its pages were mixed up"
 
 
 class Reader:
@@ -82,7 +103,7 @@ class Reader:
         self.session = session
         self.cursor = cursor  # the page to read next is the one before this event
         self.done = False
-        self.at = at
+        self.at, self.tries = at, 0
         self.unclear = False  # its page could not be told from another one
         self.asked = 0  # the last call that it was in
         self.began = ""  # the last moment on its first page
@@ -90,7 +111,10 @@ class Reader:
     def take(self, page, start):
         session = self.session
         session.numbers.update(page["numbers"])
-        self.cursor, self.unclear = page["first"], False
+        self.cursor, self.tries, self.unclear = page["first"], 0, False
+        session.spoiled = 0
+        if page["size"] > LARGE:
+            session.lines = min(session.lines + 1, len(LINES) - 1)
         if page["events"]:
             moment, first = page["events"][0]
             self.began = self.began or page["events"][-1][0]
@@ -105,6 +129,10 @@ class Reader:
             if mark not in session.marks and moment >= start:
                 session.marks.add(mark)
                 session.readers.append(Reader(session, mark, moment))
+        if page["collects"]:  # huge pages with hardly any figures: its last page is enough
+            session.collects = True
+            for reader in session.readers:
+                reader.done = True
 
 
 def parse(text):
@@ -113,10 +141,12 @@ def parse(text):
         return None
     page = json.JSONDecoder().raw_decode(text[text.index('{"ccr":'):])[0]["ccr"]
     rows, events, marks, numbers = [], [], [], set()
+    collects = False  # a run of this tool: its hooks wrote down the pages that it read
     for event in page.get("data", []):
         moment = event["created_at"]
-        kind = next((event[kind] for kind in ("rate_limit_event", "system", "result") if kind in event), {})
+        kind = next((event[kind] for kind in ("rate_limit_event", *LINES) if kind in event), {})
         body = kind.get("internal_anthropic_catchall", {})
+        collects = collects or bool(re.match(r"\w+:mcp__usage__\d", str(body.get("hook_name"))))
         numbers.update([body["session_id"]] if body.get("session_id") else [])
         events.append((moment, kind.get("uuid")))
         begun = [body.get("user_message_uuid"), *(body.get("user_message_uuids") or [])]
@@ -128,7 +158,8 @@ def parse(text):
                 for figure in (round(windows[name]["utilization"] * 100), int(windows[name]["resetsAt"])))))
         except (KeyError, TypeError, ValueError):
             pass  # an event without both figures
-    return {"rows": sorted(rows), "events": sorted(events), "numbers": numbers,
+    return {"size": len(text), "rows": sorted(rows), "events": sorted(events),
+            "collects": collects, "numbers": numbers,
             "marks": sorted(marks, key=lambda mark: mark[0]), "first": page.get("first_id"),
             "last": not page.get("has_more") or not page.get("first_id")}
 
@@ -253,6 +284,7 @@ class Collector:
         self.listed = ""  # list the sessions after this one, or None when all are known
         self.asked = None
         self.finished, self.ended, self.result = False, 0, ""
+        self.limited = 0  # calls in a row that were refused because of a limit
         self.size = 0  # calls that the last round needed
         self.told = 0  # failures that the model knows of
         self.left = 1  # calls that the model still makes in this batch
@@ -298,38 +330,56 @@ class Collector:
         ready = sorted(readers, key=lambda reader: reader.at, reverse=True)
         front = {reader.session: reader for reader in readers}.values()
         ready.sort(key=lambda reader: reader not in front)
-        # Pages that can be unclear: of one session per call, the longest ago first.
+        # Pages that can be unclear or fail: of one session per call, the longest ago first.
         doubt = [reader for reader in readers
-                 if reader.unclear or not reader.session.numbers]
+                 if reader.unclear or reader.tries or not reader.session.numbers]
         ready = [reader for reader in ready if reader not in doubt]
         if not self.week:  # one session is enough to find it: this one, or else the one before
             doubt.sort(key=lambda reader: reader.session.created, reverse=True)
             ready = [] if doubt else ready
         asked = sorted(doubt[:1] if not self.week else doubt, key=lambda reader: reader.asked)[:1]
-        if asked and not asked[0].session.numbers:  # the only one of its session
+        if asked and (asked[0].tries or asked[0].session.spoiled > 2
+                      or not asked[0].session.numbers):  # the only one of its session
             ready = [reader for reader in ready if reader.session is not asked[0].session]
         elif asked:
             asked = [reader for reader in doubt
-                     if reader.session is asked[0].session]
+                     if reader.session is asked[0].session and not reader.tries]
         asked = (asked + ready)[:SLOTS]
         for reader in asked:
             reader.asked = self.calls + 1
+        if len(asked) == 1 and asked[0].tries > 2:
+            self.pause(self.problem, asked[0].tries - 2)
         self.calls += 1
         if not asked and self.listed is None:
             self.asked = None
             return None
         self.asked = (call_id, asked, listing)
         texts = [text for reader in asked for text in (
-            reader.session.name, reader.cursor or "", "system")]
+            reader.session.name, reader.cursor or "", LINES[reader.session.lines])]
         texts += ["", "", "result"] * (SLOTS - len(asked))
         return [*texts, "none" if self.listed is None else self.listed]
+
+    def pause(self, text, seconds):
+        """Wait as long as a refusal asks for, or else for a few seconds."""
+        limit = re.search(r"retry in about (\d+) seconds", text)
+        # Room comes back little by little, so wait longer each time to get enough of it.
+        seconds = max(int(limit[1]) + 1, 5 * self.limited) if limit else min(4, seconds)
+        if seconds > ROUND:
+            raise RuntimeError(f"stopped, try again later: {text}")
+        time.sleep(seconds)
 
     def add_sessions(self, lists, others):
         """Add the sessions of the week from a page of the list."""
         found = [text for text in lists if '{"ccr":' in text]
         if not found:
-            self.fail("".join(lists[:1] or others[:1] or ["no answer"]))
+            self.tries += 1
+            self.failures += 1
+            self.problem = " ".join("".join(lists[:1] or others[:1] or ["no answer"]).split())[:250]
+            if self.tries >= TRIES:
+                raise RuntimeError(f"no list of sessions: {self.problem}")
+            self.pause(self.problem, self.tries)
             return
+        self.tries = 0
         page = json.JSONDecoder().raw_decode(found[0][found[0].index('{"ccr":'):])[0]["ccr"]
         found = [Session(row) for row in page.get("data", [])]
         self.sessions += [session for session in found if self.in_week(session)]
@@ -339,7 +389,7 @@ class Collector:
 
     def sort_out(self, asked, results):
         """Give every page to a reader of the session that it belongs to."""
-        pages, failures = [], []
+        pages, failures, mixed = [], [], set()
         for text in results:
             page = parse(text)
             invalid = re.search(r"Invalid before_id: ([\w-]+)", text)
@@ -350,10 +400,25 @@ class Collector:
                 for reader in asked:
                     if reader.cursor == invalid[1]:
                         reader.done = True
+                        if reader.began:  # it had read a page, so that was of another log
+                            mixed.add(reader.session)
             elif "session_id is required" not in text:  # that is an empty slot
                 failures.append(text)
         self.pages += len(pages)
+        limits = [text for text in failures if "rate limited" in text]
+        self.limited = self.limited + 1 if limits else 0
+        if self.limited > PATIENCE:  # waiting did not help, so do not go on asking
+            raise RuntimeError("stopped, try again later: " + " ".join(limits[0].split())[:250])
+        if limits:
+            self.pause(limits[0], 1)
         failures += ["no result"] * (len(results) < SLOTS)
+        for reader in asked:  # a refusal is about a new session: the others were read before
+            refused = [text for text in failures if "not retry" in text]
+            if not reader.session.numbers and refused:  # respect that, and leave it out
+                failures.remove(refused[0])
+                reader.done, reader.session.failed = True, "no access"
+        for session in mixed:
+            session.restart()
         # Furthest back first: a reader that is behind it can then stop.
         pages.sort(key=lambda page: page["events"][:1])
         left = {}  # the readers of each session that have no page yet
@@ -375,21 +440,26 @@ class Collector:
                 for reader, page in match(readers, mine_of[session] + pages):
                     reader.take(page, self.start)
                 left = {}
-        for readers in left.values():
+        alone = sum(map(len, left.values())) == 1  # then it is certain whose failure it is
+        for session, readers in left.items():
+            session.spoiled += bool(failures)
             for reader in readers:
                 reader.unclear = True
-        if failures:
-            self.fail(failures[0])
-        else:
-            self.tries = 0
+                if failures and (alone or not session.numbers):
+                    self.fail(reader, failures[0])
+        if failures and not alone:
+            self.failures += 1
+            self.problem = " ".join(failures[0].split())[:250]
 
-    def fail(self, text):
-        """Count a failure. What failed is asked again, but not without end."""
-        self.tries += 1
+    def fail(self, reader, text):
         self.failures += 1
         self.problem = " ".join(text.split())[:250]
-        if self.tries >= TRIES:
-            raise RuntimeError(self.problem)
+        if "rate limited" in text:
+            return  # that says nothing about this session
+        reader.tries += 1
+        reader.session.lines = min(reader.session.lines + 1, len(LINES) - 1)
+        if reader.tries >= TRIES:
+            reader.done, reader.session.failed = True, f"unread, {self.problem}"
 
     def batch(self):
         """Estimate how many more calls are needed, at most all tools once."""
@@ -421,9 +491,11 @@ class Collector:
 
     def progress(self):
         readers = self.readers()
+        skipped = [session for session in self.sessions if session.failed == "no access"]
         new, self.told = self.failures - self.told, self.failures
         return (f"going well, {len({reader.session for reader in readers})} of {len(self.sessions)} sessions left, "
                 f"{self.pages} pages read"
+                + (f", {len(skipped)} without access left out" if skipped else "")
                 + (f", {new} pages are asked again: {self.problem}" if new else ""))
 
     def finish(self):
@@ -436,8 +508,12 @@ class Collector:
         end = self.week[1].replace(tzinfo=timezone.utc).timestamp()
         moved = rows and end not in {row[4] for row in rows}
         check = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
+        failed = [f"{session.name} ({session.failed})" for session in self.sessions if session.failed]
+        runs = sum(session.collects for session in self.sessions)
         text = (f"ALL DONE, week {self.week[0]:%Y-%m-%d %H:%M} to {self.week[1]:%Y-%m-%d %H:%M} UTC: "
-                f"{len(rows)} rows from {len(self.sessions)} sessions; check {check}; "
+                f"{len(rows)} rows from {len(self.sessions) - len(failed)} sessions, "
+                + f"{runs} of them runs of this tool, read only in part, " * bool(runs) +
+                f"missing: {', '.join(failed) or 'none'}; check {check}; "
                 f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
                 f"{time.time() - self.began:.0f} s; "
                 f"file: {OUTPUT}")
