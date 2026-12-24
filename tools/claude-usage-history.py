@@ -1,45 +1,83 @@
 #!/usr/bin/env python3
-"""MCP server that reads the recorded plan usage from the log of a session.
+"""MCP server that collects recorded plan usage for as few tokens as possible.
 
 Only Claude Code can read the session logs, with the list_events tool of its
 claude-code-remote server. A page has 100 events, and the next page is known only
 after the previous one. A small model therefore calls the tools 1 to 100 of this
 server over and over. They all do the same; the numbers only keep the model from
-losing count. Each call reads a page, and none of it passes through the model:
+losing count. Each call reads SLOTS pages, and none of it passes through the model:
 
-1. The answer to a call names the session and the page, as separate pieces of text.
-2. The hook in .claude/settings.json calls list_events for it.
-3. Claude Code writes the page to its transcript. The next call reads it there.
+1. The answer to a call lists sessions and pages, as separate pieces of text.
+2. The hooks in .claude/settings.json call list_events for each of them. Only tools 1
+   to 5 also list the sessions, because an account can do that 1000 times an hour. To
+   save tokens the model does not see the list of pages, only how many are being read.
+3. Claude Code writes the pages to its transcript. The next call reads them there.
 
-The user's message names the session, like session_01AbC.
+The pages of one log are read one after another, but those of many sessions at the
+same time.
+
+A page does not say which hook it came from. What is on it carries an internal
+session number, but a page can be empty, and the number of a session is not known
+before its first page. So each call has unclear pages of at most one session.
+
+The week comes from the user's message: "this week", "last week", "2 weeks ago" or
+a date in it. Its start and end come from the reset time in the figures themselves.
 
 The figures go to ~/claude-usage-history.csv (or $CLAUDE_USAGE_HISTORY):
 time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset
 """
+import hashlib
 import json
 import os
 import re
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
 
 OUTPUT = Path(os.environ.get("CLAUDE_USAGE_HISTORY") or Path.home() / "claude-usage-history.csv")
 
+# How Claude's limits work.
+WEEK, WINDOW = timedelta(days=7), timedelta(hours=5)
+
+# These belong to .claude/settings.json: change them only together.
+SLOTS = 16  # the number of list_events hooks: pages that are read at the same time
+LISTERS = 5  # the first tools also list the sessions, see the second matcher
 REPLY = Path("/tmp/claude-usage-reply.json")  # what the model sees
 
 # How the reading works. The values were measured, and there is no need to change them.
-ROUND = 20  # calls that the model makes at a time
+ROUND = 300  # seconds that a round of calls can take, at most half the timeout in .mcp.json
 WAIT = 20  # seconds to wait for the pages of a call
-TRIES = 7  # failures in a row before giving up
+TRIES = 7  # calls in a row with a failure before giving up
 
 # How the files look.
 HEADER = "time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset\n"
-SESSION = r"\bsession_\w+"
 TOOLS = [{"name": str(number), "description": "Reads the next usage log pages",
           "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}
          for number in range(1, 101)]
+
+
+class Session:
+    def __init__(self, row):
+        self.name, self.created = row["id"], row["created_at"]
+        running = row["session_status"] == "SESSION_STATUS_RUNNING"
+        self.updated = "9" if running else row["updated_at"]
+        self.lasted = (datetime.fromisoformat(row["updated_at"][:19])
+                       - datetime.fromisoformat(self.created[:19]))
+        self.numbers = set()  # the internal numbers in its pages: it gets a new one now and then
+        self.cursor = None  # the page to read next is the one before this event
+        self.done = False
+        self.at = "9"  # how far back it was read
+        self.unclear = False  # its page could not be told from another one
+        self.asked = 0  # the last call that it was in
+
+    def take(self, page, start):
+        self.numbers.update(page["numbers"])
+        self.cursor, self.unclear = page["first"], False
+        self.at = min(self.at, page["from"])
+        self.done = page["last"] or self.at < start
 
 
 def parse(text):
@@ -47,10 +85,13 @@ def parse(text):
     if '{"ccr":' not in text:
         return None
     page = json.JSONDecoder().raw_decode(text[text.index('{"ccr":'):])[0]["ccr"]
-    rows = []
+    rows, moments, numbers = [], ["9"], set()
     for event in page.get("data", []):
         moment = event["created_at"]
-        body = event.get("rate_limit_event", {}).get("internal_anthropic_catchall", {})
+        kind = next((event[kind] for kind in ("rate_limit_event", "system", "result") if kind in event), {})
+        body = kind.get("internal_anthropic_catchall", {})
+        numbers.update([body["session_id"]] if body.get("session_id") else [])
+        moments.append(moment)
         windows = (body.get("rate_limit_info") or {}).get("unifiedWindows") or {}
         try:
             rows.append((moment, *(
@@ -58,7 +99,7 @@ def parse(text):
                 for figure in (round(windows[name]["utilization"] * 100), int(windows[name]["resetsAt"])))))
         except (KeyError, TypeError, ValueError):
             pass  # an event without both figures
-    return {"rows": rows, "first": page.get("first_id"),
+    return {"rows": rows, "from": min(moments), "numbers": numbers, "first": page.get("first_id"),
             "last": not page.get("has_more") or not page.get("first_id")}
 
 
@@ -67,7 +108,7 @@ class Transcript:
 
     def __init__(self, call_id):
         self.file, self.rest, self.results = None, b"", {}
-        self.request = ""  # the last message of the user that names a session
+        self.request = ""  # the user's message about a week, or else the last one
         self.latest = ""  # the last message of the user
         end = time.time() + WAIT
         while not self.file and time.time() < end:
@@ -91,13 +132,15 @@ class Transcript:
         if not content.strip() or row.get("isMeta"):
             return
         self.latest = row.get("uuid") or content
-        if re.search(SESSION, content):
+        about = r"week|days|month|\d{4}-\d\d-\d\d"
+        if re.search(about, content, re.I) or not re.search(about, self.request, re.I):
             self.request = content
 
-    def wait(self, call_id):
-        """Return the page of a call, or nothing if it is not there in time."""
+    def wait(self, call_id, number):
+        """Return the pages and session lists of a call, or what is there in time."""
         end = time.time() + WAIT
-        while call_id not in self.results and time.time() < end and call_id not in expired:
+        while (len(self.results.get(call_id, [])) < number and time.time() < end
+               and call_id not in expired):
             line = self.file.readline()
             if not line:
                 time.sleep(0.01)
@@ -109,49 +152,197 @@ class Transcript:
             if b'"type":"hook_' not in line:
                 continue
             result = json.loads(line).get("attachment", {})
-            if result.get("type") != "hook_success" or "/list_events" in result.get("command", ""):
+            command = result.get("command", "")
+            # A failed request is written down without its command, but its text names it.
+            if result.get("type") != "hook_success" or "/list_" in command:
                 text = result.get("stdout") or result.get("stderr") or str(result)
-                self.results[result.get("toolUseID")] = text
-        return self.results.pop(call_id, "")
+                is_list = "/list_sessions" in command or (
+                    not command and re.search("list.sessions", text[:200]) is not None)
+                self.results.setdefault(result.get("toolUseID"), []).append((is_list, text))
+        results = self.results.pop(call_id, [])
+        return ([text for is_list, text in results if not is_list],
+                [text for is_list, text in results if is_list])
+
+
+NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+
+
+def asked_week(request):
+    """Return the week that the user asked for: a date in it, or how many weeks ago."""
+    date = re.search(r"\d{4}-\d\d-\d\d", request)
+    if date:
+        return datetime.fromisoformat(date[0])
+    ago = re.search(rf"\b(\d+|an?|{'|'.join(NUMBERS)}) weeks? ago", request, re.I)
+    if ago:
+        number = ago[1].lower()
+        return int(number) if number.isdigit() else NUMBERS.index(number) if number in NUMBERS else 1
+    if re.search(r"\bweek before last\b", request, re.I):
+        return 2
+    if re.search(r"\b(last|previous|past) week\b", request, re.I):
+        return 1
+    if (re.search(r"\b(this|current|running) week\b", request, re.I)
+            or not re.search(r"week|days|month|\bago\b|yesterday", request, re.I)):
+        return 0
+    raise RuntimeError('which week? Say "this week", "last week", "3 weeks ago" or a date in it, like 2026-01-31')
+
+
+def find_week(request, reset):
+    """Return the start and end of the week that the user asked for."""
+    reset = datetime.fromtimestamp(reset, timezone.utc).replace(tzinfo=None)
+    now, asked = datetime.now(timezone.utc).replace(tzinfo=None), asked_week(request)
+    now = asked + timedelta(hours=23) if isinstance(asked, datetime) else now - asked * WEEK
+    start = reset + (now - reset) // WEEK * WEEK
+    return start, start + WEEK
 
 
 class Collector:
     def __init__(self, call_id):
         self.transcript = Transcript(call_id)
-        name = re.search(SESSION, self.transcript.request)
-        if not name:
-            raise RuntimeError("which session? Give its name, like session_01AbC")
-        self.session = name[0]
-        self.cursor = None  # the page to read next is the one before this event
-        self.done = False
-        self.rows = set()
-        self.asked = None  # the last call
+        asked_week(self.transcript.request)  # stops here if it is not clear
+        self.week = None  # not known before the first figures
+        self.first, self.start, self.end = "", "", "9"  # keep from, read back to, keep until
+        self.sessions, self.rows = [], set()
+        self.listed = ""  # list the sessions after this one, or None when all are known
+        self.asked = None
         self.finished, self.ended, self.result = False, 0, ""
-        self.left = 1  # calls that the model still makes in this round
-        self.calls = self.pages = self.tries = 0
+        self.told = 0  # failures that the model knows of
+        self.left = 1  # calls that the model still makes in this batch
+        self.calls = self.pages = self.tries = self.failures = 0
+        self.problem = ""  # the last failure
+        self.round = (time.time(), 0)  # when this round of calls started, and at which call
+        self.began = time.time()
 
-    def step(self, call_id):
-        """Handle the page of the previous call, and return what to read now."""
+    def set_week(self):
+        """Find the week with the newest figures, and drop the other sessions."""
+        self.week = find_week(self.transcript.request, max(self.rows)[4])
+        # The first 5-hour window of the week can start before the week does.
+        self.first = self.start = (self.week[0] - WINDOW).isoformat()
+        self.end = self.week[1].isoformat()
+        self.sessions = [session for session in self.sessions if self.in_week(session)]
+        for session in self.sessions:
+            session.done = session.done or session.at < self.start
+
+    def unread(self):
+        return [session for session in self.sessions if not session.done]
+
+    def in_week(self, session):
+        return session.created < self.end and session.updated >= self.start
+
+    def step(self, call_id, listing):
+        """Handle the results of the previous call, and return what to read now."""
         if self.asked:
-            text = self.transcript.wait(self.asked)
+            previous, asked, listed = self.asked
+            pages, lists = self.transcript.wait(previous, SLOTS + listed)
+            if previous not in expired:  # else its hooks did not run, so ask again
+                self.sort_out(asked, pages)
+                if listed and self.listed is not None:
+                    self.add_sessions(lists, [text for text in pages if "session_id is" not in text])
+            if not self.week and self.rows:
+                self.set_week()
+        # Pages that can be unclear: one per call, the longest ago first.
+        doubt = [session for session in self.unread() if session.unclear or not session.numbers]
+        ready = [session for session in self.unread() if session not in doubt]
+        if not self.week:  # one session is enough to find it: this one, or else the one before
+            doubt.sort(key=lambda session: session.created, reverse=True)
+            ready = [] if doubt else ready
+        asked = sorted(doubt[:1] if not self.week else doubt, key=lambda session: session.asked)[:1]
+        asked = (asked + ready)[:SLOTS]
+        for session in asked:
+            session.asked = self.calls + 1
+        self.calls += 1
+        if not asked and self.listed is None:
+            self.asked = None
+            return None
+        self.asked = (call_id, asked, listing)
+        texts = [text for session in asked for text in (session.name, session.cursor or "", "system")]
+        texts += ["", "", "result"] * (SLOTS - len(asked))
+        return [*texts, "none" if self.listed is None else self.listed]
+
+    def add_sessions(self, lists, others):
+        """Add the sessions of the week from a page of the list."""
+        found = [text for text in lists if '{"ccr":' in text]
+        if not found:
+            self.fail("".join(lists[:1] or others[:1] or ["no answer"]))
+            return
+        page = json.JSONDecoder().raw_decode(found[0][found[0].index('{"ccr":'):])[0]["ccr"]
+        found = [Session(row) for row in page.get("data", [])]
+        self.sessions += [session for session in found if self.in_week(session)]
+        # Long sessions need the most calls, so they start first.
+        self.sessions.sort(key=lambda session: session.lasted, reverse=True)
+        self.listed = page.get("last_id") if page.get("has_more") else None
+
+    def sort_out(self, asked, results):
+        """Give every page to the session that it belongs to."""
+        pages, failures = [], []
+        for text in results:
             page = parse(text)
             if page:
+                pages.append(page)
                 self.rows.update(page["rows"])
-                self.cursor, self.done = page["first"], page["last"]
-                self.pages, self.tries = self.pages + 1, 0
-            else:  # ask the same page again, but not without end
-                self.tries += 1
-                if self.tries >= TRIES:
-                    raise RuntimeError(" ".join(text.split())[:250] or "no answer")
-        if self.done:
-            return None
-        self.calls, self.asked = self.calls + 1, call_id
-        return [self.session, self.cursor or ""]
+            elif "session_id is required" not in text:  # that is an empty slot
+                failures.append(text)
+        self.pages += len(pages)
+        failures += ["no result"] * (len(results) < SLOTS)
+        left = []  # the sessions that have no page yet
+        for session in asked:
+            mine = [page for page in pages if page["numbers"] & session.numbers]
+            if len(mine) == 1:
+                session.take(mine[0], self.start)
+                pages.remove(mine[0])
+            else:
+                left.append(session)
+        # A page with an unknown number can also be of a session that got a new number. So it
+        # goes to a session only if all others have theirs; else they are asked again, apart.
+        if len(left) == len(pages) == 1 and not failures:
+            left.pop().take(pages[0], self.start)
+        for session in left:
+            session.unclear = True
+        if failures:
+            self.fail(failures[0])
+        else:
+            self.tries = 0
+
+    def fail(self, text):
+        """Count a failure. What failed is asked again, but not without end."""
+        self.tries += 1
+        self.failures += 1
+        self.problem = " ".join(text.split())[:250]
+        if self.tries >= TRIES:
+            raise RuntimeError(self.problem)
+
+    def next_round(self):
+        """Say how many calls the model makes now."""
+        began, first = self.round
+        pace = (time.time() - began) / max(1, self.calls - first)
+        self.round = (time.time(), self.calls)
+        # They all start at the same time, and expire after the timeout in .mcp.json.
+        self.left = max(5, min(len(TOOLS), int(ROUND / max(pace, .1))))
+        return self.left
+
+    def progress(self):
+        new, self.told = self.failures - self.told, self.failures
+        return (f"going well, {len(self.unread())} of {len(self.sessions)} sessions left, "
+                f"{self.pages} pages read"
+                + (f", {new} pages are asked again: {self.problem}" if new else ""))
 
     def finish(self):
-        rows = sorted(self.rows)
-        OUTPUT.write_text(HEADER + "".join(",".join(map(str, row)) + "\n" for row in rows))
-        return f"ALL DONE, {self.session}: {len(rows)} rows from {self.pages} pages; file: {OUTPUT}"
+        if not self.week:
+            raise RuntimeError("no usage figures found")
+        rows = sorted(row for row in self.rows if self.first <= row[0] < self.end)
+        lines = [",".join(map(str, row)) for row in rows]
+        text = HEADER + "".join(line + "\n" for line in lines)
+        OUTPUT.write_text(text)
+        end = self.week[1].replace(tzinfo=timezone.utc).timestamp()
+        moved = rows and end not in {row[4] for row in rows}
+        check = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
+        text = (f"ALL DONE, week {self.week[0]:%Y-%m-%d %H:%M} to {self.week[1]:%Y-%m-%d %H:%M} UTC: "
+                f"{len(rows)} rows from {len(self.sessions)} sessions; check {check}; "
+                f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
+                f"{time.time() - self.began:.0f} s; "
+                f"file: {OUTPUT}")
+        if moved:
+            text += "; NOTE: the figures have other weekly reset times, so the reset moved since then"
+        return text
 
 
 output = threading.Lock()
@@ -197,13 +388,13 @@ def answer(number, params, arrived):
             send(number, {"content": [{"type": "text", "text": text}], "isError": True})
             return
         collector = collector or Collector(call_id)
-        texts = collector.step(call_id)
+        texts = collector.step(call_id, int(params["name"]) <= LISTERS)
         if texts:
             collector.left -= 1
-            text = "reading a page"
+            pages = sum(1 for name in texts[:-1:3] if name)
+            text = f"reading {pages} pages"
             if not collector.left:
-                collector.left = ROUND
-                text = f"going well, {collector.pages} pages read. Next: 1 to {ROUND}"
+                text = f"{collector.progress()}. Next: 1 to {collector.next_round()}"
             show(text)
             send(number, {"content": [{"type": "text", "text": text} for text in texts]})
             return

@@ -95,8 +95,266 @@
               "session_id": "${tool_response.0.text}",
               "before_id": "${tool_response.1.text}",
               "kinds": [
-                "rate_limit_event"
+                "rate_limit_event",
+                "result",
+                "${tool_response.2.text}"
               ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.3.text}",
+              "before_id": "${tool_response.4.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.5.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.6.text}",
+              "before_id": "${tool_response.7.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.8.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.9.text}",
+              "before_id": "${tool_response.10.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.11.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.12.text}",
+              "before_id": "${tool_response.13.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.14.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.15.text}",
+              "before_id": "${tool_response.16.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.17.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.18.text}",
+              "before_id": "${tool_response.19.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.20.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.21.text}",
+              "before_id": "${tool_response.22.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.23.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.24.text}",
+              "before_id": "${tool_response.25.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.26.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.27.text}",
+              "before_id": "${tool_response.28.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.29.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.30.text}",
+              "before_id": "${tool_response.31.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.32.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.33.text}",
+              "before_id": "${tool_response.34.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.35.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.36.text}",
+              "before_id": "${tool_response.37.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.38.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.39.text}",
+              "before_id": "${tool_response.40.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.41.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.42.text}",
+              "before_id": "${tool_response.43.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.44.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.45.text}",
+              "before_id": "${tool_response.46.text}",
+              "kinds": [
+                "rate_limit_event",
+                "result",
+                "${tool_response.47.text}"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__usage__[1-5]$",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_sessions",
+            "input": {
+              "after_id": "${tool_response.48.text}",
+              "mine": true,
               "limit": 100
             },
             "timeout": 10
