@@ -13,8 +13,11 @@ losing count. Each call reads SLOTS pages, and none of it passes through the mod
    save tokens the model does not see the list of pages, only how many are being read.
 3. Claude Code writes the pages to its transcript. The next call reads them there.
 
-The pages of one log are read one after another, but those of many sessions at the
-same time.
+A long log would take hundreds of calls if its pages were read one after another.
+But status lines all through a turn, and its result, name the message that the turn
+started with. That is a bookmark: reading also goes on before that message, while the
+rest of the turn is still being read. So a log is read in many places at once, by
+"readers". A reader stops where another one has been.
 
 A page does not say which hook it came from. What is on it carries an internal
 session number, but a page can be empty, and the number of a session is not known
@@ -67,17 +70,41 @@ class Session:
         self.lasted = (datetime.fromisoformat(row["updated_at"][:19])
                        - datetime.fromisoformat(self.created[:19]))
         self.numbers = set()  # the internal numbers in its pages: it gets a new one now and then
-        self.cursor = None  # the page to read next is the one before this event
+        self.seen, self.marks = set(), set()  # events and bookmarks that were found
+        self.readers = [Reader(self)]
+        self.track = []  # how far back each call got, to estimate what is left
+
+
+class Reader:
+    """Reads the log of a session back from one place."""
+
+    def __init__(self, session, cursor=None, at="9"):
+        self.session = session
+        self.cursor = cursor  # the page to read next is the one before this event
         self.done = False
-        self.at = "9"  # how far back it was read
+        self.at = at
         self.unclear = False  # its page could not be told from another one
         self.asked = 0  # the last call that it was in
+        self.began = ""  # the last moment on its first page
 
     def take(self, page, start):
-        self.numbers.update(page["numbers"])
+        session = self.session
+        session.numbers.update(page["numbers"])
         self.cursor, self.unclear = page["first"], False
-        self.at = min(self.at, page["from"])
-        self.done = page["last"] or self.at < start
+        if page["events"]:
+            moment, first = page["events"][0]
+            self.began = self.began or page["events"][-1][0]
+            self.at = min(self.at, moment)
+            # Another reader was here already, and it went on from here.
+            self.done = self.done or first in session.seen
+            session.seen.update(event for _, event in page["events"] if event)
+        self.done = self.done or page["last"] or self.at < start
+        # The other turns on this page started after the first one, so on this page too.
+        turn = [mark for mark in page["marks"] if mark[0] == page["marks"][0][0]]
+        for moment, mark in reversed(turn):  # the start of the turn is the last to get a reader
+            if mark not in session.marks and moment >= start:
+                session.marks.add(mark)
+                session.readers.append(Reader(session, mark, moment))
 
 
 def parse(text):
@@ -85,13 +112,15 @@ def parse(text):
     if '{"ccr":' not in text:
         return None
     page = json.JSONDecoder().raw_decode(text[text.index('{"ccr":'):])[0]["ccr"]
-    rows, moments, numbers = [], ["9"], set()
+    rows, events, marks, numbers = [], [], [], set()
     for event in page.get("data", []):
         moment = event["created_at"]
         kind = next((event[kind] for kind in ("rate_limit_event", "system", "result") if kind in event), {})
         body = kind.get("internal_anthropic_catchall", {})
         numbers.update([body["session_id"]] if body.get("session_id") else [])
-        moments.append(moment)
+        events.append((moment, kind.get("uuid")))
+        begun = [body.get("user_message_uuid"), *(body.get("user_message_uuids") or [])]
+        marks += [(moment, mark) for mark in begun if mark]
         windows = (body.get("rate_limit_info") or {}).get("unifiedWindows") or {}
         try:
             rows.append((moment, *(
@@ -99,8 +128,27 @@ def parse(text):
                 for figure in (round(windows[name]["utilization"] * 100), int(windows[name]["resetsAt"])))))
         except (KeyError, TypeError, ValueError):
             pass  # an event without both figures
-    return {"rows": rows, "from": min(moments), "numbers": numbers, "first": page.get("first_id"),
+    return {"rows": sorted(rows), "events": sorted(events), "numbers": numbers,
+            "marks": sorted(marks, key=lambda mark: mark[0]), "first": page.get("first_id"),
             "last": not page.get("has_more") or not page.get("first_id")}
+
+
+def match(readers, pages):
+    """Pair the readers of one session with their pages, by time.
+
+    A reader that has read before goes on just before the moment it got to. The other
+    readers start at a bookmark, and those are in the same order as their turns."""
+    def newest(page):
+        return page["events"][-1][0] if page["events"] else ""
+    pages, pairs, new = list(pages), [], []
+    for reader in sorted(readers, key=lambda reader: reader.at):
+        before = [page for page in pages if page["events"] and newest(page) <= reader.at]
+        if reader.began and before:
+            pairs.append((reader, max(before, key=newest)))
+            pages.remove(pairs[-1][1])
+        else:
+            new.append(reader)
+    return pairs + list(zip(new, sorted(pages, key=newest)))
 
 
 class Transcript:
@@ -205,6 +253,7 @@ class Collector:
         self.listed = ""  # list the sessions after this one, or None when all are known
         self.asked = None
         self.finished, self.ended, self.result = False, 0, ""
+        self.size = 0  # calls that the last round needed
         self.told = 0  # failures that the model knows of
         self.left = 1  # calls that the model still makes in this batch
         self.calls = self.pages = self.tries = self.failures = 0
@@ -219,11 +268,11 @@ class Collector:
         self.first = self.start = (self.week[0] - WINDOW).isoformat()
         self.end = self.week[1].isoformat()
         self.sessions = [session for session in self.sessions if self.in_week(session)]
-        for session in self.sessions:
-            session.done = session.done or session.at < self.start
+        for reader in self.readers():
+            reader.done = reader.done or reader.at < self.start
 
-    def unread(self):
-        return [session for session in self.sessions if not session.done]
+    def readers(self):
+        return [reader for session in self.sessions for reader in session.readers if not reader.done]
 
     def in_week(self, session):
         return session.created < self.end and session.updated >= self.start
@@ -239,22 +288,39 @@ class Collector:
                     self.add_sessions(lists, [text for text in pages if "session_id is" not in text])
             if not self.week and self.rows:
                 self.set_week()
-        # Pages that can be unclear: one per call, the longest ago first.
-        doubt = [session for session in self.unread() if session.unclear or not session.numbers]
-        ready = [session for session in self.unread() if session not in doubt]
+        for session in {reader.session for reader in self.readers()}:
+            back = min(reader.at for reader in session.readers)
+            if back != "9":
+                session.track = [*session.track[-60:], datetime.fromisoformat(back[:19])]
+        readers = self.readers()
+        # First the reader that is furthest back in each session, because it finds the
+        # bookmarks. Then the latest: those were started first, so it is a long turn.
+        ready = sorted(readers, key=lambda reader: reader.at, reverse=True)
+        front = {reader.session: reader for reader in readers}.values()
+        ready.sort(key=lambda reader: reader not in front)
+        # Pages that can be unclear: of one session per call, the longest ago first.
+        doubt = [reader for reader in readers
+                 if reader.unclear or not reader.session.numbers]
+        ready = [reader for reader in ready if reader not in doubt]
         if not self.week:  # one session is enough to find it: this one, or else the one before
-            doubt.sort(key=lambda session: session.created, reverse=True)
+            doubt.sort(key=lambda reader: reader.session.created, reverse=True)
             ready = [] if doubt else ready
-        asked = sorted(doubt[:1] if not self.week else doubt, key=lambda session: session.asked)[:1]
+        asked = sorted(doubt[:1] if not self.week else doubt, key=lambda reader: reader.asked)[:1]
+        if asked and not asked[0].session.numbers:  # the only one of its session
+            ready = [reader for reader in ready if reader.session is not asked[0].session]
+        elif asked:
+            asked = [reader for reader in doubt
+                     if reader.session is asked[0].session]
         asked = (asked + ready)[:SLOTS]
-        for session in asked:
-            session.asked = self.calls + 1
+        for reader in asked:
+            reader.asked = self.calls + 1
         self.calls += 1
         if not asked and self.listed is None:
             self.asked = None
             return None
         self.asked = (call_id, asked, listing)
-        texts = [text for session in asked for text in (session.name, session.cursor or "", "system")]
+        texts = [text for reader in asked for text in (
+            reader.session.name, reader.cursor or "", "system")]
         texts += ["", "", "result"] * (SLOTS - len(asked))
         return [*texts, "none" if self.listed is None else self.listed]
 
@@ -272,31 +338,46 @@ class Collector:
         self.listed = page.get("last_id") if page.get("has_more") else None
 
     def sort_out(self, asked, results):
-        """Give every page to the session that it belongs to."""
+        """Give every page to a reader of the session that it belongs to."""
         pages, failures = [], []
         for text in results:
             page = parse(text)
+            invalid = re.search(r"Invalid before_id: ([\w-]+)", text)
             if page:
                 pages.append(page)
                 self.rows.update(page["rows"])
+            elif invalid:  # a bookmark that is not in the log
+                for reader in asked:
+                    if reader.cursor == invalid[1]:
+                        reader.done = True
             elif "session_id is required" not in text:  # that is an empty slot
                 failures.append(text)
         self.pages += len(pages)
         failures += ["no result"] * (len(results) < SLOTS)
-        left = []  # the sessions that have no page yet
-        for session in asked:
-            mine = [page for page in pages if page["numbers"] & session.numbers]
-            if len(mine) == 1:
-                session.take(mine[0], self.start)
-                pages.remove(mine[0])
-            else:
-                left.append(session)
+        # Furthest back first: a reader that is behind it can then stop.
+        pages.sort(key=lambda page: page["events"][:1])
+        left = {}  # the readers of each session that have no page yet
+        for reader in asked:
+            if not reader.done:
+                left.setdefault(reader.session, []).append(reader)
+        mine_of = {}
+        for session in list(left):
+            mine = mine_of[session] = [page for page in pages if page["numbers"] & session.numbers]
+            if mine and len(mine) == len(left[session]):
+                for reader, page in match(left.pop(session), mine):
+                    reader.take(page, self.start)
+            pages = [page for page in pages if page not in mine]
         # A page with an unknown number can also be of a session that got a new number. So it
         # goes to a session only if all others have theirs; else they are asked again, apart.
-        if len(left) == len(pages) == 1 and not failures:
-            left.pop().take(pages[0], self.start)
-        for session in left:
-            session.unclear = True
+        if len(left) == 1 and not failures:
+            [(session, readers)] = left.items()
+            if len(readers) == len(mine_of[session]) + len(pages):
+                for reader, page in match(readers, mine_of[session] + pages):
+                    reader.take(page, self.start)
+                left = {}
+        for readers in left.values():
+            for reader in readers:
+                reader.unclear = True
         if failures:
             self.fail(failures[0])
         else:
@@ -310,18 +391,38 @@ class Collector:
         if self.tries >= TRIES:
             raise RuntimeError(self.problem)
 
+    def batch(self):
+        """Estimate how many more calls are needed, at most all tools once."""
+        unknown = len(TOOLS)
+        readers = self.readers()
+        if not self.week or self.listed is not None:
+            return unknown
+        needed = [15, len(readers)]
+        for session in {reader.session for reader in readers if reader is reader.session.readers[-1]}:
+            track = session.track
+            back = track[0] - track[-1] if track else timedelta()
+            if not back:
+                return unknown
+            left = max(timedelta(), track[-1] - datetime.fromisoformat(self.start))
+            needed.append(left / back * (len(track) - 1))
+        # A few too many cost less than another round.
+        return int(max(needed) * 1.15) + 5
+
     def next_round(self):
         """Say how many calls the model makes now."""
         began, first = self.round
         pace = (time.time() - began) / max(1, self.calls - first)
         self.round = (time.time(), self.calls)
         # They all start at the same time, and expire after the timeout in .mcp.json.
-        self.left = max(5, min(len(TOOLS), int(ROUND / max(pace, .1))))
+        # Each round is longer than the one before, so that there are not many.
+        self.size = max(self.batch(), 2 * self.size)
+        self.left = max(5, min(len(TOOLS), self.size, int(ROUND / max(pace, .1))))
         return self.left
 
     def progress(self):
+        readers = self.readers()
         new, self.told = self.failures - self.told, self.failures
-        return (f"going well, {len(self.unread())} of {len(self.sessions)} sessions left, "
+        return (f"going well, {len({reader.session for reader in readers})} of {len(self.sessions)} sessions left, "
                 f"{self.pages} pages read"
                 + (f", {new} pages are asked again: {self.problem}" if new else ""))
 
