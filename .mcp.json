@@ -8,8 +8,14 @@
       "alwaysLoad": true,
       "timeout": 600000,
       "env": {
+        "QUICK": "no",
         "USE_SAVED": "yes",
         "SAVE": "no",
+        "READ_FROM": "3",
+        "STOP_BELOW": "10",
+        "WINDOW_ENDS": "3",
+        "IGNORE_MINUTES": "10",
+        "WINDOWS_PER_WEEK": "8.7",
         "DATA_BRANCH": "data"
       }
     }

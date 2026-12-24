@@ -32,7 +32,11 @@ The weeks are kept on the branch "data", which shares no history with the tools.
 week that is there already is not collected again, and of the running week, kept as
 "partial", only what is new.
 
-The settings are in .mcp.json. The user's message goes first: "a fresh look", "use the saved data", "do not save it".
+The limits count for the whole account, so sessions of the same time show the same
+figures. A quick look therefore reads only where two known figures that follow each
+other differ too much, and stops when no large difference is left, see gaps().
+
+The settings are in .mcp.json. The user's message goes first: "a complete look", "a fresh look", "use the saved data", "do not save it".
 
 The figures go to ~/claude-usage-history.csv (or $CLAUDE_USAGE_HISTORY):
 time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset
@@ -49,13 +53,32 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
 
+PROBLEMS = []  # settings that are no number, to tell the user
+
+
+def setting(name, default, least):
+    """Return a number from .mcp.json."""
+    text = os.environ.get(name) or default
+    try:
+        return max(least, float(text))
+    except ValueError:
+        PROBLEMS.append(f"{name} is not a number, so {default} was used")
+        return default
+
+
 # Settings: change these in .mcp.json, not here.
 OUTPUT = Path(os.environ.get("CLAUDE_USAGE_HISTORY") or Path.home() / "claude-usage-history.csv")
 BRANCH = os.environ.get("DATA_BRANCH") or "data"  # where the weeks are kept
+STEP = setting("READ_FROM", 3, 1)  # read between figures that differ this many points
+COARSE = max(STEP, setting("STOP_BELOW", 10, 1))  # stop when no two differ this much
+ENDS = setting("WINDOW_ENDS", 3, 1)  # read the end of a window if this many points can be missing there
+SHORT = setting("IGNORE_MINUTES", 10, 0) * 60  # seconds between figures that are too short to matter
+POINT = setting("WINDOWS_PER_WEEK", 8.7, 1)  # full 5-hour windows that use up the weekly limit
 
 # How Claude's limits work.
 WEEK, WINDOW = timedelta(days=7), timedelta(hours=5)
 HOURLY = 30_000  # log requests that an account can make in an hour
+SLACK = 0.5  # percent of the weekly limit that rounding can hide between two figures
 
 # These belong to .claude/settings.json: change them only together.
 SLOTS = 16  # the number of list_events hooks: pages that are read at the same time
@@ -75,9 +98,14 @@ OVERLAP = timedelta(hours=1)  # read again before the end of a partial week
 # How the files look.
 HEADER = "time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset\n"
 PARTIAL = "-partial"  # the end of the name of a week that was not over yet
+QUICK = "-quick"  # the same for a week from a quick look
 TOOLS = [{"name": str(number), "description": "Reads the next usage log pages",
           "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}
          for number in range(1, 101)]
+
+
+def seconds(moment):
+    return datetime.fromisoformat(moment[:19]).replace(tzinfo=timezone.utc).timestamp()
 
 
 class Session:
@@ -95,6 +123,7 @@ class Session:
         self.spoiled = 0  # calls in a row in which one of its pages failed
         self.lines = 0  # what else to read, see LINES
         self.readers = [Reader(self)]
+        self.size = 0  # its largest page
         self.track = []  # how far back each call got, to estimate what is left
 
     def restart(self):
@@ -125,6 +154,7 @@ class Reader:
         session.numbers.update(page["numbers"])
         self.cursor, self.tries, self.unclear = page["first"], 0, False
         session.spoiled = 0
+        session.size = max(session.size, page["size"])
         if page["size"] > LARGE:
             session.lines = min(session.lines + 1, len(LINES) - 1)
         if page["events"]:
@@ -295,6 +325,7 @@ class Archive:
 
         Without files it only notes how many log requests were used."""
         week = next(iter(texts), "no week")[:10]
+        quick = all(QUICK in name for name in texts)
         now = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%S}"
         problem = ""
         for attempt in range(5):
@@ -302,7 +333,8 @@ class Archive:
             self.look()  # another run can have saved something since the start
             try:
                 files = git("ls-tree", "--full-tree", self.last).splitlines() if self.last else []
-                files = [file for file in files if week not in file]  # replace this week
+                # Replace this week, but a quick look does not replace what is complete.
+                files = [file for file in files if week not in file or quick and QUICK not in file]
                 for name, text in texts.items():
                     blob = git("hash-object", "-w", "--stdin", text=text).strip()
                     files.append(f"100644 blob {blob}\t{name}")
@@ -322,6 +354,7 @@ class Archive:
 
 NOT = r"(\bno|\bnot|\bnever|n.t|\bwithout) "
 CHOICES = {  # what the user can say for no and for yes
+    "QUICK": (NOT + r"(a )?quick|\bcomplete|\beverything\b", r"\bquick"),
     "USE_SAVED": (NOT + r"(use |using )?(the |any )?saved|\bfresh|from scratch", r"\bsaved\b"),
     "SAVE": (NOT + r"((want|have|need|to|be|it|this|that|them|anything) )*"
              r"(save|saving|store|stored|keep|kept|push|pushed|saved(?! (data|figures|weeks?|files?|results?)))\b",
@@ -378,11 +411,16 @@ class Collector:
         self.sessions, self.rows = [], set()
         self.archive = Archive()
         self.saving = wanted(self.transcript.request, "SAVE")
-        self.saved = self.archive.weeks if wanted(self.transcript.request, "USE_SAVED") else []
+        self.hurry = wanted(self.transcript.request, "QUICK")
+        self.saved = [name for name in self.archive.weeks if self.hurry or QUICK not in name]
+        if not wanted(self.transcript.request, "USE_SAVED"):
+            self.saved = []
         self.listed = ""  # list the sessions after this one, or None when all are known
         self.asked = None
         self.finished, self.ended, self.result = False, 0, ""
         self.limited = 0  # calls in a row that were refused because of a limit
+        self.stopped = False  # a quick look that did not read everything
+        self.patchy = False  # it went on from a quick look, so there can be holes in it
         self.size = 0  # calls that the last round needed
         self.told = 0  # failures that the model knows of
         self.left = 1  # calls that the model still makes in this batch
@@ -404,14 +442,15 @@ class Collector:
     def find_kept(self):
         """Return the text of the week if it is kept already."""
         week = self.kept_week()
-        name = week and f"{week[0]:%Y-%m-%d}.csv"
-        if name not in self.saved:
+        name = week and next((f"{week[0]:%Y-%m-%d}{kind}.csv" for kind in ("", QUICK)
+                              if f"{week[0]:%Y-%m-%d}{kind}.csv" in self.saved), None)
+        if not name:
             return None
         text = self.archive.read(name)
         OUTPUT.write_text(text)
         remark = self.archive.remarks.get(name[:10])
         return (f"ALL DONE, week {week[0]:%Y-%m-%d %H:%M} to {week[1]:%Y-%m-%d %H:%M} UTC: "
-                f"{text.count(chr(10)) - 1} rows, saved by an earlier run; "
+                f"{text.count(chr(10)) - 1} rows, saved by an earlier {'quick look' if QUICK in name else 'run'}; "
                 f"file: {OUTPUT}" + (f"; NOTE: {remark}" if remark else ""))
 
     def check_room(self):
@@ -419,7 +458,7 @@ class Collector:
 
         Nothing tells how much is left, so this counts what the runs that save have noted."""
         week = self.kept_week()
-        partial = week and f"{week[0]:%Y-%m-%d}{PARTIAL}.csv" in self.saved
+        partial = week and any(name.startswith(f"{week[0]:%Y-%m-%d}{PARTIAL}") for name in self.saved)
         used, needed = self.archive.used, FEW if partial else NEEDED
         total = left = sum(count for _, count in used)
         if left + needed <= HOURLY or "start anyway" in self.transcript.request.lower():
@@ -444,8 +483,9 @@ class Collector:
         # The first 5-hour window of the week can start before the week does.
         self.first = self.start = (self.week[0] - WINDOW).isoformat()
         self.end = self.week[1].isoformat()
-        name = f"{self.week[0]:%Y-%m-%d}{PARTIAL}.csv"
-        if name in self.saved:
+        name = next((name for name in self.saved if name.startswith(f"{self.week[0]:%Y-%m-%d}{PARTIAL}")), "")
+        if name:
+            self.patchy = QUICK in name
             for line in self.archive.read(name).splitlines()[1:]:
                 moment, *figures = line.split(",")
                 self.rows.add((moment, *map(int, figures)))
@@ -476,7 +516,7 @@ class Collector:
             back = min(reader.at for reader in session.readers)
             if back != "9":
                 session.track = [*session.track[-60:], datetime.fromisoformat(back[:19])]
-        readers = self.readers()
+        readers = self.useful() if self.hurry and self.week else self.readers()
         # First the reader that is furthest back in each session, because it finds the
         # bookmarks. Then the latest: those were started first, so it is a long turn.
         ready = sorted(readers, key=lambda reader: reader.at, reverse=True)
@@ -502,7 +542,8 @@ class Collector:
         if len(asked) == 1 and asked[0].tries > 2:
             self.pause(self.problem, asked[0].tries - 2)
         self.calls += 1
-        if not asked and self.listed is None:
+        self.stopped = self.hurry and self.enough() and bool(self.readers())
+        if self.stopped or not asked and self.listed is None:
             self.asked = None
             return None
         self.asked = (call_id, asked, listing)
@@ -510,6 +551,67 @@ class Collector:
             reader.session.name, reader.cursor or "", LINES[reader.session.lines])]
         texts += ["", "", "result"] * (SLOTS - len(asked))
         return [*texts, "none" if self.listed is None else self.listed]
+
+    def unread(self):
+        """Return each reader with the times, from and to, that it did not read yet."""
+        parts = []
+        for session in self.sessions:
+            began = [reader.began for reader in session.readers if reader.began]
+            for reader in session.readers:
+                if not reader.done:
+                    # It stops at the latest where the reader before it started.
+                    parts.append((reader, (max([time for time in began if time < reader.at],
+                                               default=max(session.created, self.start)),
+                                           min(reader.at, session.updated, self.end))))
+        return parts
+
+    def gaps(self, step=STEP):
+        """Return the times, from and to, between which more usage can be hidden.
+
+        The figures only go up. So if they are about the same at two moments, there is
+        not much to find in between."""
+        week = self.week[0].isoformat()
+        # With the figures before the week, for the 5-hour window that it starts in.
+        known = [(self.first, 0, 0, 0)] + sorted(
+            (moment, figure, reset, weekly) for moment, figure, reset, weekly, end in self.rows
+            if self.first <= moment < self.end)
+        gaps = [(known[-1][0], self.end)]
+        for (moment, figure, reset, weekly), (then, later, next_reset, next_weekly) in zip(known, known[1:]):
+            if then <= week or seconds(then) - seconds(max(moment, week)) < SHORT:
+                continue
+            if moment < week and next_weekly < weekly:
+                weekly = 0  # the new week started in between
+            if weekly - next_weekly >= COARSE:
+                missed = COARSE  # after an early reset of the limits nothing is known
+            elif reset == next_reset:
+                missed = later - figure
+            else:
+                # The figures start at 0 in a new window, so the end of the one before leaves no
+                # trace. But when it ended is known, and when the new one started too.
+                ended, began = (datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+                                for at in (reset, next_reset - WINDOW.total_seconds()))
+                hidden = (next_weekly - weekly + SLACK) * POINT - later
+                if later >= step:
+                    gaps.append((max(moment, week, began), then))
+                if hidden >= ENDS:
+                    whole = next_reset - reset >= 2 * WINDOW.total_seconds() or not reset
+                    gaps.append((max(moment, week), began if whole else min(began, max(ended, moment))))
+                continue
+            if missed >= step:
+                gaps.append((max(moment, week), then))
+        return gaps
+
+    def useful(self, step=STEP):
+        """Return the readers that can still find something, for a quick look."""
+        gaps = self.gaps(step)
+        found = [reader for reader, (first, last) in self.unread()
+                 if any(first < end and last > start for start, end in gaps)]
+        # The large pages of the runs of this tool are slow, and mostly not needed.
+        return [reader for reader in found if reader.session.size <= LARGE] or found
+
+    def enough(self):
+        """Tell if what was not read yet can hardly change the graph."""
+        return bool(self.week) and self.listed is None and not self.useful(COARSE)
 
     def pause(self, text, seconds):
         """Wait as long as a refusal asks for, or else for a few seconds."""
@@ -660,7 +762,8 @@ class Collector:
         OUTPUT.write_text(text)
         over = self.week[1] < datetime.now(timezone.utc).replace(tzinfo=None)
         first = f"{self.week[0]:%Y-%m-%d}"
-        name = first + PARTIAL * (not over) + ".csv"
+        quick = self.stopped or self.patchy
+        name = first + PARTIAL * (not over) + QUICK * quick + ".csv"
         end = self.week[1].replace(tzinfo=timezone.utc).timestamp()
         moved = rows and end not in {row[4] for row in rows}
         skipped = sum(session.failed == "no access" for session in self.sessions)
@@ -670,6 +773,8 @@ class Collector:
             kept = "not saved"
         elif not rows or any(session.failed.startswith("unread") for session in self.sessions):
             kept = "not saved, it is not complete"
+        elif quick and f"{first}.csv" in self.archive.weeks:
+            kept = "not saved, because the complete week is"
         else:
             kept = self.archive.add({name: text}, self.note(), remark)
         if self.saving and self.noted < self.calls:
@@ -677,13 +782,14 @@ class Collector:
         check = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
         failed = [f"{session.name} ({session.failed})" for session in self.sessions if session.failed]
         runs = sum(session.collects for session in self.sessions)
-        text = (f"ALL DONE, week {self.week[0]:%Y-%m-%d %H:%M} to {self.week[1]:%Y-%m-%d %H:%M} UTC: "
+        text = ("ALL DONE" + " (quick look, 5-hour windows can be a few percent higher)" * quick +
+                f", week {self.week[0]:%Y-%m-%d %H:%M} to {self.week[1]:%Y-%m-%d %H:%M} UTC: "
                 f"{len(rows)} rows from {len(self.sessions) - len(failed)} sessions, "
                 + f"{runs} of them runs of this tool, read only in part, " * bool(runs) +
                 f"missing: {', '.join(failed) or 'none'}; check {check}; "
                 f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
                 f"{time.time() - self.began:.0f} s; "
-                f"{kept}; file: {OUTPUT}")
+                f"{kept}; file: {OUTPUT}" + "".join(f"; NOTE: {problem}" for problem in PROBLEMS))
         if moved:
             text += "; NOTE: the figures have other weekly reset times, so the reset moved since then"
         return text
