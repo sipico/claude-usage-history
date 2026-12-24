@@ -38,6 +38,8 @@ other differ too much, and stops when no large difference is left, see gaps().
 
 The settings are in .mcp.json. The user's message goes first: "a complete look", "a fresh look", "use the saved data", "do not save it".
 
+"Right now" reads only the newest figures, from this session or the one used last.
+
 The figures go to ~/claude-usage-history.csv (or $CLAUDE_USAGE_HISTORY):
 time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset
 """
@@ -253,7 +255,7 @@ class Transcript:
         if not content.strip() or row.get("isMeta"):
             return
         self.latest = row.get("uuid") or content
-        about = r"week|days|month|\d{4}-\d\d-\d\d"
+        about = r"week|days|month|\d{4}-\d\d-\d\d|" + RIGHT_NOW
         if re.search(about, content, re.I) or not re.search(about, self.request, re.I):
             self.request = content
 
@@ -371,6 +373,15 @@ def wanted(request, setting):
     return os.environ.get(setting, "").lower() in ("yes", "1", "true", "on")
 
 
+RIGHT_NOW = r"\bright now\b|\bat (this|the) moment\b|\bcurrent (plan )?usage\b|\busage now\b"
+FRESH = 5 * 60  # seconds that figures count as "right now"; older ones are only given if need be
+
+
+def duration(seconds):
+    days, hours, minutes = int(seconds // 86400), int(seconds // 3600 % 24), int(seconds // 60 % 60)
+    return f"{days} d {hours} h" if days else f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
 NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
 
 
@@ -409,8 +420,10 @@ class Collector:
         self.week = None  # not known before the first figures
         self.first, self.start, self.end = "", "", "9"  # keep from, read back to, keep until
         self.sessions, self.rows = [], set()
+        self.now = (bool(re.search(RIGHT_NOW, self.transcript.request, re.I))
+                    and "history" not in self.transcript.request.lower())
         self.archive = Archive()
-        self.saving = wanted(self.transcript.request, "SAVE")
+        self.saving = wanted(self.transcript.request, "SAVE") and not self.now
         self.hurry = wanted(self.transcript.request, "QUICK")
         self.saved = [name for name in self.archive.weeks if self.hurry or QUICK not in name]
         if not wanted(self.transcript.request, "USE_SAVED"):
@@ -434,7 +447,7 @@ class Collector:
         """Return the week that the user asked for, from the saved figures, or None.
 
         Older figures don't tell it: the weekly reset can have moved since then."""
-        if not self.saved:
+        if not self.saved or self.now:
             return None
         reset = int(self.archive.read(self.saved[-1]).splitlines()[-1].split(",")[4])
         return find_week(self.transcript.request, reset) if reset > time.time() - WEEK.total_seconds() else None
@@ -457,6 +470,8 @@ class Collector:
         """Stop before the start if earlier runs left too little of the hourly limit.
 
         Nothing tells how much is left, so this counts what the runs that save have noted."""
+        if self.now:  # a few calls
+            return
         week = self.kept_week()
         partial = week and any(name.startswith(f"{week[0]:%Y-%m-%d}{PARTIAL}") for name in self.saved)
         used, needed = self.archive.used, FEW if partial else NEEDED
@@ -510,7 +525,9 @@ class Collector:
                 self.sort_out(asked, pages)
                 if listed and self.listed is not None:
                     self.add_sessions(lists, [text for text in pages if "session_id is" not in text])
-            if not self.week and self.rows:
+            if self.now and self.rows and (seconds(max(self.rows)[0]) > time.time() - FRESH or self.pages > 4):
+                return None
+            if not self.week and self.rows and not self.now:
                 self.set_week()
         for session in {reader.session for reader in self.readers()}:
             back = min(reader.at for reader in session.readers)
@@ -527,7 +544,8 @@ class Collector:
                  if reader.unclear or reader.tries or not reader.session.numbers]
         ready = [reader for reader in ready if reader not in doubt]
         if not self.week:  # one session is enough to find it: this one, or else the one before
-            doubt.sort(key=lambda reader: reader.session.created, reverse=True)
+            doubt.sort(key=lambda reader: (self.now and reader.session.updated, reader.session.created),
+                       reverse=True)
             ready = [] if doubt else ready
         asked = sorted(doubt[:1] if not self.week else doubt, key=lambda reader: reader.asked)[:1]
         if asked and (asked[0].tries or asked[0].session.spoiled > 2
@@ -717,6 +735,8 @@ class Collector:
 
     def batch(self):
         """Estimate how many more calls are needed, at most all tools once."""
+        if self.now:  # a call for the sessions, one for this one, and one to read its page
+            return 3
         # With a partial week there is less to read.
         unknown = 20 if any(PARTIAL in name for name in self.saved) else len(TOOLS)
         readers = self.readers()
@@ -753,7 +773,20 @@ class Collector:
                 + (f", {len(skipped)} without access left out" if skipped else "")
                 + (f", {new} pages are asked again: {self.problem}" if new else ""))
 
+    def right_now(self):
+        """Return the newest figures as text. A window that is over does not count any more."""
+        now, (moment, *figures) = time.time(), max(self.rows)
+        text = f"ALL DONE, usage at {moment[:10]} {moment[11:16]} UTC, {duration(now - seconds(moment))} ago: "
+        parts = []
+        for name, used, reset in ("5-hour window", *figures[:2]), ("week", *figures[2:]):
+            at = f"{datetime.fromtimestamp(reset, timezone.utc):%a %d %b %H:%M} UTC"
+            parts.append(f"{name} {used}% used, resets in {duration(reset - now)} ({at})" if reset > now else
+                         f"{name} was over at {at}, so its {used}% does not count any more")
+        return text + "; ".join(parts)
+
     def finish(self):
+        if self.now and self.rows:
+            return self.right_now()
         if not self.week:
             raise RuntimeError("no usage figures found")
         rows = sorted(row for row in self.rows if self.first <= row[0] < self.end)

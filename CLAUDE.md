@@ -2,7 +2,7 @@
 
 This repo collects the user's recorded Claude plan usage from their session logs. It only reads the logs.
 
-## When the user asks for the usage history of a week
+## When the user asks for the usage right now, or the usage history of a week
 
 1. Call only `mcp__usage__1`, at once. The tools find in the user's message what to read.
 2. Do what the last answer says:
