@@ -28,6 +28,11 @@ before its first page. So each call has unclear pages of at most one session.
 
 The week comes from the user's message: "this week", "last week", "2 weeks ago" or
 a date in it. Its start and end come from the reset time in the figures themselves.
+The weeks are kept on the branch "data", which shares no history with the tools. A
+week that is there already is not collected again, and of the running week, kept as
+"partial", only what is new.
+
+The settings are in .mcp.json. The user's message goes first: "a fresh look", "use the saved data", "do not save it".
 
 The figures go to ~/claude-usage-history.csv (or $CLAUDE_USAGE_HISTORY):
 time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset
@@ -36,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -43,10 +49,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
 
+# Settings: change these in .mcp.json, not here.
 OUTPUT = Path(os.environ.get("CLAUDE_USAGE_HISTORY") or Path.home() / "claude-usage-history.csv")
+BRANCH = os.environ.get("DATA_BRANCH") or "data"  # where the weeks are kept
 
 # How Claude's limits work.
 WEEK, WINDOW = timedelta(days=7), timedelta(hours=5)
+HOURLY = 30_000  # log requests that an account can make in an hour
 
 # These belong to .claude/settings.json: change them only together.
 SLOTS = 16  # the number of list_events hooks: pages that are read at the same time
@@ -59,10 +68,13 @@ LINES = ["system", "result"]  # what to read with the figures and results, by si
 ROUND = 300  # seconds that a round of calls can take, at most half the timeout in .mcp.json
 WAIT = 20  # seconds to wait for the pages of a call
 TRIES = 7  # unexplained failures before giving up on a session, with more time between them
+NEEDED, FEW = 12_000, 2_000  # log requests to have left at the start: for a week, for a partial one
 PATIENCE = 8  # times in a row to wait for room under the hourly limit, longer every time
+OVERLAP = timedelta(hours=1)  # read again before the end of a partial week
 
 # How the files look.
 HEADER = "time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset\n"
+PARTIAL = "-partial"  # the end of the name of a week that was not over yet
 TOOLS = [{"name": str(number), "description": "Reads the next usage log pages",
           "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}
          for number in range(1, 101)]
@@ -243,6 +255,89 @@ class Transcript:
                 [text for is_list, text in results if is_list])
 
 
+def git(*arguments, text=""):
+    """Run git on this repo and return what it says. The commits do not name the user."""
+    author = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+              for key, value in (("NAME", "claude-usage-history"), ("EMAIL", "usage@localhost"))}
+    return subprocess.run(["git", *arguments], input=text, cwd=Path(__file__).parent, check=True,
+                          capture_output=True, text=True, timeout=30, env={**os.environ, **author}).stdout
+
+
+class Archive:
+    """The weeks that were collected before, on a branch of their own."""
+
+    def __init__(self):
+        self.look()
+
+    def look(self):
+        """See what is on the branch now."""
+        self.last, self.weeks, self.used, self.remarks = None, [], [], {}
+        try:
+            git("fetch", "--depth", "1", "origin", BRANCH)
+            self.last = git("rev-parse", "FETCH_HEAD").strip()
+            files = git("ls-tree", "--full-tree", "--name-only", self.last)
+            self.weeks = sorted(re.findall(r"\S+\.csv", files))
+            # What the last commit says, because every run passes it on: remarks about the
+            # weeks, and the log requests of the last hour with their time.
+            notes = git("log", "-1", "--format=%B", self.last)
+            self.remarks = dict(re.findall(r"^remark (\S+) (.+)$", notes, re.M))
+            hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            self.used = [(moment, int(count)) for moment, count in re.findall(
+                r"^used (\S+) (\d+)$", notes, re.M) if moment > hour_ago]
+        except (OSError, subprocess.SubprocessError):
+            pass  # nothing is kept yet, or it can't be reached
+
+    def read(self, name):
+        return git("show", f"{self.last}:{name}")
+
+    def add(self, texts, used=0, remark=""):
+        """Keep the files of a week, without touching those that are checked out.
+
+        Without files it only notes how many log requests were used."""
+        week = next(iter(texts), "no week")[:10]
+        now = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%S}"
+        problem = ""
+        for attempt in range(5):
+            time.sleep(attempt)
+            self.look()  # another run can have saved something since the start
+            try:
+                files = git("ls-tree", "--full-tree", self.last).splitlines() if self.last else []
+                files = [file for file in files if week not in file]  # replace this week
+                for name, text in texts.items():
+                    blob = git("hash-object", "-w", "--stdin", text=text).strip()
+                    files.append(f"100644 blob {blob}\t{name}")
+                tree = git("mktree", text="".join(file + "\n" for file in files)).strip()
+                parent = ["-p", self.last] if self.last else []
+                remarks = {**self.remarks, **({week: remark} if texts else {})}
+                notes = [f"remark {name} {text}" for name, text in sorted(remarks.items()) if text]
+                notes += [f"used {moment} {count}" for moment, count in [*self.used, (now, used)] if count]
+                commit = git("commit-tree", tree, *parent, "-m",
+                             "\n".join([f"Week of {week}" if texts else "Log requests", "", *notes])).strip()
+                git("push", "origin", f"{commit}:refs/heads/{BRANCH}")
+                return f"saved on the branch {BRANCH}"
+            except (OSError, subprocess.SubprocessError) as error:
+                problem = f"not saved: {getattr(error, 'stderr', '') or error}"[:200].replace("\n", " ")
+        return problem
+
+
+NOT = r"(\bno|\bnot|\bnever|n.t|\bwithout) "
+CHOICES = {  # what the user can say for no and for yes
+    "USE_SAVED": (NOT + r"(use |using )?(the |any )?saved|\bfresh|from scratch", r"\bsaved\b"),
+    "SAVE": (NOT + r"((want|have|need|to|be|it|this|that|them|anything) )*"
+             r"(save|saving|store|stored|keep|kept|push|pushed|saved(?! (data|figures|weeks?|files?|results?)))\b",
+             r"\bsave (it|this|that|them|(the|these|those) (weeks?|results?|figures|data))\b")}
+
+
+def wanted(request, setting):
+    """Return what the user's message says about a setting, or else the setting."""
+    no, yes = CHOICES[setting]
+    if re.search(no, request, re.I):
+        return False
+    if re.search(yes, request, re.I):
+        return True
+    return os.environ.get(setting, "").lower() in ("yes", "1", "true", "on")
+
+
 NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
 
 
@@ -281,6 +376,9 @@ class Collector:
         self.week = None  # not known before the first figures
         self.first, self.start, self.end = "", "", "9"  # keep from, read back to, keep until
         self.sessions, self.rows = [], set()
+        self.archive = Archive()
+        self.saving = wanted(self.transcript.request, "SAVE")
+        self.saved = self.archive.weeks if wanted(self.transcript.request, "USE_SAVED") else []
         self.listed = ""  # list the sessions after this one, or None when all are known
         self.asked = None
         self.finished, self.ended, self.result = False, 0, ""
@@ -292,6 +390,53 @@ class Collector:
         self.problem = ""  # the last failure
         self.round = (time.time(), 0)  # when this round of calls started, and at which call
         self.began = time.time()
+        self.noted = 0  # calls that are noted on the branch
+
+    def kept_week(self):
+        """Return the week that the user asked for, from the saved figures, or None.
+
+        Older figures don't tell it: the weekly reset can have moved since then."""
+        if not self.saved:
+            return None
+        reset = int(self.archive.read(self.saved[-1]).splitlines()[-1].split(",")[4])
+        return find_week(self.transcript.request, reset) if reset > time.time() - WEEK.total_seconds() else None
+
+    def find_kept(self):
+        """Return the text of the week if it is kept already."""
+        week = self.kept_week()
+        name = week and f"{week[0]:%Y-%m-%d}.csv"
+        if name not in self.saved:
+            return None
+        text = self.archive.read(name)
+        OUTPUT.write_text(text)
+        remark = self.archive.remarks.get(name[:10])
+        return (f"ALL DONE, week {week[0]:%Y-%m-%d %H:%M} to {week[1]:%Y-%m-%d %H:%M} UTC: "
+                f"{text.count(chr(10)) - 1} rows, saved by an earlier run; "
+                f"file: {OUTPUT}" + (f"; NOTE: {remark}" if remark else ""))
+
+    def check_room(self):
+        """Stop before the start if earlier runs left too little of the hourly limit.
+
+        Nothing tells how much is left, so this counts what the runs that save have noted."""
+        week = self.kept_week()
+        partial = week and f"{week[0]:%Y-%m-%d}{PARTIAL}.csv" in self.saved
+        used, needed = self.archive.used, FEW if partial else NEEDED
+        total = left = sum(count for _, count in used)
+        if left + needed <= HOURLY or "start anyway" in self.transcript.request.lower():
+            return
+        for moment, count in sorted(used):  # each run makes room an hour after its end
+            left -= count
+            if left + needed <= HOURLY:
+                break
+        room = datetime.fromisoformat(moment) + timedelta(hours=1, minutes=1)
+        raise RuntimeError(f"not started: the runs of the last hour used {total} of the {HOURLY} log requests "
+                           f"per hour, and this one can need {needed}. There is room again at {room:%H:%M} UTC, "
+                           'or say "start anyway"')
+
+    def note(self):
+        """Return the log requests since the last time: every call makes one per hook."""
+        used, self.noted = (self.calls - self.noted) * SLOTS, self.calls
+        return used
 
     def set_week(self):
         """Find the week with the newest figures, and drop the other sessions."""
@@ -299,6 +444,13 @@ class Collector:
         # The first 5-hour window of the week can start before the week does.
         self.first = self.start = (self.week[0] - WINDOW).isoformat()
         self.end = self.week[1].isoformat()
+        name = f"{self.week[0]:%Y-%m-%d}{PARTIAL}.csv"
+        if name in self.saved:
+            for line in self.archive.read(name).splitlines()[1:]:
+                moment, *figures = line.split(",")
+                self.rows.add((moment, *map(int, figures)))
+                last = moment
+            self.start = max(self.start, (datetime.fromisoformat(last[:19]) - OVERLAP).isoformat())
         self.sessions = [session for session in self.sessions if self.in_week(session)]
         for reader in self.readers():
             reader.done = reader.done or reader.at < self.start
@@ -463,7 +615,8 @@ class Collector:
 
     def batch(self):
         """Estimate how many more calls are needed, at most all tools once."""
-        unknown = len(TOOLS)
+        # With a partial week there is less to read.
+        unknown = 20 if any(PARTIAL in name for name in self.saved) else len(TOOLS)
         readers = self.readers()
         if not self.week or self.listed is not None:
             return unknown
@@ -505,8 +658,22 @@ class Collector:
         lines = [",".join(map(str, row)) for row in rows]
         text = HEADER + "".join(line + "\n" for line in lines)
         OUTPUT.write_text(text)
+        over = self.week[1] < datetime.now(timezone.utc).replace(tzinfo=None)
+        first = f"{self.week[0]:%Y-%m-%d}"
+        name = first + PARTIAL * (not over) + ".csv"
         end = self.week[1].replace(tzinfo=timezone.utc).timestamp()
         moved = rows and end not in {row[4] for row in rows}
+        skipped = sum(session.failed == "no access" for session in self.sessions)
+        remark = ", ".join([f"sessions left out without access: {skipped}"] * bool(skipped)
+                           + ["the weekly reset moved since then"] * bool(moved))
+        if not self.saving:
+            kept = "not saved"
+        elif not rows or any(session.failed.startswith("unread") for session in self.sessions):
+            kept = "not saved, it is not complete"
+        else:
+            kept = self.archive.add({name: text}, self.note(), remark)
+        if self.saving and self.noted < self.calls:
+            self.archive.add({}, self.note())
         check = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
         failed = [f"{session.name} ({session.failed})" for session in self.sessions if session.failed]
         runs = sum(session.collects for session in self.sessions)
@@ -516,7 +683,7 @@ class Collector:
                 f"missing: {', '.join(failed) or 'none'}; check {check}; "
                 f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
                 f"{time.time() - self.began:.0f} s; "
-                f"file: {OUTPUT}")
+                f"{kept}; file: {OUTPUT}")
         if moved:
             text += "; NOTE: the figures have other weekly reset times, so the reset moved since then"
         return text
@@ -564,8 +731,13 @@ def answer(number, params, arrived):
         if collector and collector.finished:
             send(number, {"content": [{"type": "text", "text": text}], "isError": True})
             return
-        collector = collector or Collector(call_id)
-        texts = collector.step(call_id, int(params["name"]) <= LISTERS)
+        kept = None
+        if not collector:
+            collector = Collector(call_id)
+            kept = collector.find_kept()
+            if not kept:
+                collector.check_room()
+        texts = None if kept else collector.step(call_id, int(params["name"]) <= LISTERS)
         if texts:
             collector.left -= 1
             pages = sum(1 for name in texts[:-1:3] if name)
@@ -575,9 +747,11 @@ def answer(number, params, arrived):
             show(text)
             send(number, {"content": [{"type": "text", "text": text} for text in texts]})
             return
-        text = collector.finish()
+        text = kept or collector.finish()
     except Exception as error:  # the model has to hear about it, whatever it is
         text = f"failed: {type(error).__name__}: {error}"
+        if collector and collector.saving and collector.noted < collector.calls:
+            collector.archive.add({}, collector.note())
         if collector and not collector.calls:
             collector = None  # it did not start, so a next call can try again
     if collector:  # do not go on, also not after a failure

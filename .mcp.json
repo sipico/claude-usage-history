@@ -6,7 +6,12 @@
         "tools/claude-usage-history.py"
       ],
       "alwaysLoad": true,
-      "timeout": 600000
+      "timeout": 600000,
+      "env": {
+        "USE_SAVED": "yes",
+        "SAVE": "no",
+        "DATA_BRANCH": "data"
+      }
     }
   }
 }
