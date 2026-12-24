@@ -1,0 +1,108 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__usage"
+    ],
+    "deny": [
+      "Agent",
+      "Artifact",
+      "ArtifactCheck",
+      "ArtifactComments",
+      "ArtifactData",
+      "Bash",
+      "AskUserQuestion",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "Edit",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitPlanMode",
+      "ExitWorktree",
+      "Glob",
+      "Grep",
+      "ListAgents",
+      "ListConnectors",
+      "ListPlugins",
+      "ListSkills",
+      "MarkChapter",
+      "McpTaskCheck",
+      "McpTaskResumePolling",
+      "McpTaskShowQuestion",
+      "Monitor",
+      "NotebookEdit",
+      "PushNotification",
+      "ReadNotifications",
+      "ReportFindings",
+      "SavePlugin",
+      "ScheduleWakeup",
+      "SearchMcpRegistry",
+      "SearchPlugins",
+      "SearchSkills",
+      "SendMessage",
+      "ShowOnboardingRolePicker",
+      "Skill",
+      "SuggestConnectors",
+      "SuggestPluginInstall",
+      "SuggestSkills",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskOutput",
+      "TaskStop",
+      "TaskUpdate",
+      "TodoWrite",
+      "ToolSearch",
+      "WebFetch",
+      "WebSearch",
+      "Workflow",
+      "WrapUp",
+      "Write",
+      "mcp__claude-code-remote",
+      "mcp__claude-artifacts",
+      "WaitForMcpServers",
+      "mcp__*__batch",
+      "mcp__*__create",
+      "mcp__*__delete",
+      "mcp__*__export",
+      "mcp__*__guide",
+      "mcp__*__query",
+      "mcp__*__read",
+      "mcp__*__update"
+    ]
+  },
+  "promptCacheTtl": "5m",
+  "env": {
+    "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
+    "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
+    "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "mcp__usage__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat /tmp/claude-usage-reply.json"
+          },
+          {
+            "type": "mcp_tool",
+            "server": "claude-code-remote",
+            "tool": "list_events",
+            "input": {
+              "session_id": "${tool_response.0.text}",
+              "before_id": "${tool_response.1.text}",
+              "kinds": [
+                "rate_limit_event"
+              ],
+              "limit": 100
+            },
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

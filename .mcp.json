@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "usage": {
+      "command": "python3",
+      "args": [
+        "tools/claude-usage-history.py"
+      ],
+      "alwaysLoad": true,
+      "timeout": 600000
+    }
+  }
+}
