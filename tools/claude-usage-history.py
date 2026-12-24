@@ -98,7 +98,9 @@ PATIENCE = 8  # times in a row to wait for room under the hourly limit, longer e
 OVERLAP = timedelta(hours=1)  # read again before the end of a partial week
 
 # How the files look.
+TOKENS = "inputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "outputTokens"
 HEADER = "time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset\n"
+YARDSTICK = "yardstick"  # the branch with the validation runs, to compare the others with
 PARTIAL = "-partial"  # the end of the name of a week that was not over yet
 QUICK = "-quick"  # the same for a week from a quick look
 TOOLS = [{"name": str(number), "description": "Reads the next usage log pages",
@@ -125,7 +127,8 @@ class Session:
         self.spoiled = 0  # calls in a row in which one of its pages failed
         self.lines = 0  # what else to read, see LINES
         self.readers = [Reader(self)]
-        self.size = 0  # its largest page
+        self.calls, self.pages, self.size = [], 0, 0  # for the timings
+        self.details = []  # its pages, for a validation run
         self.track = []  # how far back each call got, to estimate what is left
 
     def restart(self):
@@ -156,7 +159,10 @@ class Reader:
         session.numbers.update(page["numbers"])
         self.cursor, self.tries, self.unclear = page["first"], 0, False
         session.spoiled = 0
-        session.size = max(session.size, page["size"])
+        session.pages, session.size = session.pages + 1, max(session.size, page["size"])
+        times = [moment for moment, _ in page["events"]] or [""]
+        session.details.append((self.asked, session.readers.index(self), times[0], times[-1],
+                                page["size"], len(page["marks"]), page["rows"], page["scopes"], page["tokens"]))
         if page["size"] > LARGE:
             session.lines = min(session.lines + 1, len(LINES) - 1)
         if page["events"]:
@@ -184,7 +190,7 @@ def parse(text):
     if '{"ccr":' not in text:
         return None
     page = json.JSONDecoder().raw_decode(text[text.index('{"ccr":'):])[0]["ccr"]
-    rows, events, marks, numbers = [], [], [], set()
+    rows, scopes, tokens, events, marks, numbers = [], [], [], [], [], set()
     collects = False  # a run of this tool: its hooks wrote down the pages that it read
     for event in page.get("data", []):
         moment = event["created_at"]
@@ -195,15 +201,28 @@ def parse(text):
         events.append((moment, kind.get("uuid")))
         begun = [body.get("user_message_uuid"), *(body.get("user_message_uuids") or [])]
         marks += [(moment, mark) for mark in begun if mark]
-        windows = (body.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+        limits = body.get("rate_limit_info") or {}
+        windows = limits.get("unifiedWindows") or {}
         try:
             rows.append((moment, *(
                 figure for name in ("five_hour", "seven_day")
                 for figure in (round(windows[name]["utilization"] * 100), int(windows[name]["resetsAt"])))))
         except (KeyError, TypeError, ValueError):
             pass  # an event without both figures
-    return {"size": len(text), "rows": sorted(rows), "events": sorted(events),
-            "collects": collects, "numbers": numbers,
+        try:  # limits for a part of the usage, probably one model; their names are codes
+            others = (limits.get("usageScopes") or {}).get("others") or {}
+            scopes += [(moment, at, round(others[name]["utilization"] * 100),
+                        int(others[name]["resets_at"])) for at, name in enumerate(sorted(others), 1)]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        try:  # what a turn used, sub-agents included; the time is the end of the turn
+            used = body.get("model_usage_since_last_result") or {}
+            tokens += [(moment, model, *(int(used[model].get(name) or 0) for name in TOKENS))
+                       for model in sorted(used)]
+        except (AttributeError, LookupError, TypeError, ValueError):
+            pass
+    return {"size": len(text), "rows": sorted(rows), "scopes": scopes, "tokens": tokens,
+            "events": sorted(events), "collects": collects, "numbers": numbers,
             "marks": sorted(marks, key=lambda mark: mark[0]), "first": page.get("first_id"),
             "last": not page.get("has_more") or not page.get("first_id")}
 
@@ -231,6 +250,7 @@ class Transcript:
 
     def __init__(self, call_id):
         self.file, self.rest, self.results = None, b"", {}
+        self.took = {}  # milliseconds for each request, for the timings
         self.request = ""  # the user's message about a week, or else the last one
         self.latest = ""  # the last message of the user
         end = time.time() + WAIT
@@ -279,6 +299,8 @@ class Transcript:
             # A failed request is written down without its command, but its text names it.
             if result.get("type") != "hook_success" or "/list_" in command:
                 text = result.get("stdout") or result.get("stderr") or str(result)
+                kind = "empty" if "session_id is" in text else "page"
+                self.took.setdefault(kind, []).append(result.get("durationMs") or 0)
                 is_list = "/list_sessions" in command or (
                     not command and re.search("list.sessions", text[:200]) is not None)
                 self.results.setdefault(result.get("toolUseID"), []).append((is_list, text))
@@ -298,14 +320,15 @@ def git(*arguments, text=""):
 class Archive:
     """The weeks that were collected before, on a branch of their own."""
 
-    def __init__(self):
+    def __init__(self, branch=BRANCH):
+        self.branch = branch
         self.look()
 
     def look(self):
         """See what is on the branch now."""
         self.last, self.weeks, self.used, self.remarks = None, [], [], {}
         try:
-            git("fetch", "--depth", "1", "origin", BRANCH)
+            git("fetch", "--depth", "1", "origin", self.branch)
             self.last = git("rev-parse", "FETCH_HEAD").strip()
             files = git("ls-tree", "--full-tree", "--name-only", self.last)
             self.weeks = sorted(re.findall(r"\S+\.csv", files))
@@ -347,8 +370,8 @@ class Archive:
                 notes += [f"used {moment} {count}" for moment, count in [*self.used, (now, used)] if count]
                 commit = git("commit-tree", tree, *parent, "-m",
                              "\n".join([f"Week of {week}" if texts else "Log requests", "", *notes])).strip()
-                git("push", "origin", f"{commit}:refs/heads/{BRANCH}")
-                return f"saved on the branch {BRANCH}"
+                git("push", "origin", f"{commit}:refs/heads/{self.branch}")
+                return f"saved on the branch {self.branch}"
             except (OSError, subprocess.SubprocessError) as error:
                 problem = f"not saved: {getattr(error, 'stderr', '') or error}"[:200].replace("\n", " ")
         return problem
@@ -356,8 +379,8 @@ class Archive:
 
 NOT = r"(\bno|\bnot|\bnever|n.t|\bwithout) "
 CHOICES = {  # what the user can say for no and for yes
-    "QUICK": (NOT + r"(a )?quick|\bcomplete|\beverything\b", r"\bquick"),
-    "USE_SAVED": (NOT + r"(use |using )?(the |any )?saved|\bfresh|from scratch", r"\bsaved\b"),
+    "QUICK": (NOT + r"(a )?quick|\bcomplete|\beverything\b|\bvalidation", r"\bquick"),
+    "USE_SAVED": (NOT + r"(use |using )?(the |any )?saved|\bfresh|from scratch|\bvalidation", r"\bsaved\b"),
     "SAVE": (NOT + r"((want|have|need|to|be|it|this|that|them|anything) )*"
              r"(save|saving|store|stored|keep|kept|push|pushed|saved(?! (data|figures|weeks?|files?|results?)))\b",
              r"\bsave (it|this|that|them|(the|these|those) (weeks?|results?|figures|data))\b")}
@@ -425,6 +448,8 @@ class Collector:
         self.archive = Archive()
         self.saving = wanted(self.transcript.request, "SAVE") and not self.now
         self.hurry = wanted(self.transcript.request, "QUICK")
+        self.validation = "validation run" in self.transcript.request.lower()
+        self.yardstick = Archive(YARDSTICK)
         self.saved = [name for name in self.archive.weeks if self.hurry or QUICK not in name]
         if not wanted(self.transcript.request, "USE_SAVED"):
             self.saved = []
@@ -442,6 +467,8 @@ class Collector:
         self.round = (time.time(), 0)  # when this round of calls started, and at which call
         self.began = time.time()
         self.noted = 0  # calls that are noted on the branch
+        self.known = []  # the 5-hour windows after every 25 calls, for the timings
+        self.timings = []  # for each call: seconds since the start, and pages asked
 
     def kept_week(self):
         """Return the week that the user asked for, from the saved figures, or None.
@@ -498,6 +525,12 @@ class Collector:
         # The first 5-hour window of the week can start before the week does.
         self.first = self.start = (self.week[0] - WINDOW).isoformat()
         self.end = self.week[1].isoformat()
+        if self.validation:  # these are expensive, so they run once
+            if self.week[1] > datetime.now(timezone.utc).replace(tzinfo=None):
+                raise RuntimeError("this week is not over yet, so it can't be a yardstick")
+            if (f"{self.week[0]:%Y-%m-%d}.csv" in self.yardstick.weeks
+                    and "replace the yardstick" not in self.transcript.request.lower()):
+                raise RuntimeError("this week has a yardstick already; \"replace the yardstick\" runs it again")
         name = next((name for name in self.saved if name.startswith(f"{self.week[0]:%Y-%m-%d}{PARTIAL}")), "")
         if name:
             self.patchy = QUICK in name
@@ -565,6 +598,11 @@ class Collector:
             self.asked = None
             return None
         self.asked = (call_id, asked, listing)
+        self.timings.append((time.time() - self.began, len(asked)))
+        if self.calls % 25 == 0 and "timings" in self.transcript.request:
+            self.known.append(self.windows())
+        for session in {reader.session for reader in asked}:
+            session.calls.append(self.calls)
         texts = [text for reader in asked for text in (
             reader.session.name, reader.cursor or "", LINES[reader.session.lines])]
         texts += ["", "", "result"] * (SLOTS - len(asked))
@@ -630,6 +668,14 @@ class Collector:
     def enough(self):
         """Tell if what was not read yet can hardly change the graph."""
         return bool(self.week) and self.listed is None and not self.useful(COARSE)
+
+    def windows(self):
+        """Return the highest figure of each 5-hour window that is known now."""
+        highest = {}
+        for moment, figure, reset, *_ in self.rows:
+            if self.first <= moment < self.end:
+                highest[reset] = max(figure, highest.get(reset, 0))
+        return highest
 
     def pause(self, text, seconds):
         """Wait as long as a refusal asks for, or else for a few seconds."""
@@ -773,6 +819,37 @@ class Collector:
                 + (f", {len(skipped)} without access left out" if skipped else "")
                 + (f", {new} pages are asked again: {self.problem}" if new else ""))
 
+    def details(self):
+        """Return every page and figure with numbers for the sessions, not their names."""
+        lines = ["kind,session,page,call,reader,from,to,size,marks or five,reset,seven,seven_reset"]
+        for number, session in enumerate(self.sessions, 1):
+            lines.append(f"session,{number},,,,{session.created},{session.updated},{session.size}")
+            for at, (call, reader, first, last, size, marks, rows, scopes, tokens) in enumerate(
+                    session.details, 1):
+                lines.append(f"page,{number},{at},{call},{reader},{first},{last},{size},{marks}")
+                lines += [f"figure,{number},{at},{call},{reader},{row[0]},,,{','.join(map(str, row[1:]))}"
+                          for row in rows]
+                lines += [f"scope,{number},{at},{call},{reader},{moment},,,{name},{end},{used},{end}"
+                          for moment, name, used, end in sorted(scopes)]
+                lines += [f"tokens,{number},{at},{call},{reader},{','.join(map(str, turn))}"
+                          for turn in sorted(tokens)]
+        return "\n".join(lines) + "\n"
+
+    def compare(self, rows, yardstick):
+        """Say how close the figures are to those of the validation run of the week."""
+        real = [(line.split(",")[0], *map(int, line.split(",")[1:])) for line in yardstick.splitlines()[1:]]
+        found, true, some, error = {}, {}, set(rows), 0
+        for row in sorted({*real, *rows}):
+            moment, figure, reset = row[:3]
+            true[reset] = max(figure, true.get(reset, 0))
+            if row in some:
+                found[reset] = max(figure, found.get(reset, 0))
+            if moment >= self.week[0].isoformat():
+                error = max(error, true[reset] - found.get(reset, 0))
+        return (f"compared with the yardstick: {len(found)} of {len(true)} windows, together "
+                f"{sum(found.values())} of {sum(true.values())}%, largest error at the end of a window "
+                f"{max(true[key] - found.get(key, 0) for key in true)}, at any time {error}")
+
     def right_now(self):
         """Return the newest figures as text. A window that is over does not count any more."""
         now, (moment, *figures) = time.time(), max(self.rows)
@@ -793,6 +870,7 @@ class Collector:
         lines = [",".join(map(str, row)) for row in rows]
         text = HEADER + "".join(line + "\n" for line in lines)
         OUTPUT.write_text(text)
+        content = text
         over = self.week[1] < datetime.now(timezone.utc).replace(tzinfo=None)
         first = f"{self.week[0]:%Y-%m-%d}"
         quick = self.stopped or self.patchy
@@ -823,8 +901,33 @@ class Collector:
                 f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
                 f"{time.time() - self.began:.0f} s; "
                 f"{kept}; file: {OUTPUT}" + "".join(f"; NOTE: {problem}" for problem in PROBLEMS))
+        if self.validation:
+            text += "; as the yardstick: " + (
+                "not saved" if not self.saving
+                else "not saved, it is not complete" if "unread" in str(failed)
+                else self.yardstick.add({f"{first}.csv": content, f"{first}-details.csv": self.details()}))
+        elif f"{first}.csv" in self.yardstick.weeks and "timings" in self.transcript.request:
+            text += "; " + self.compare(rows, self.yardstick.read(f"{first}.csv"))
         if moved:
             text += "; NOTE: the figures have other weekly reset times, so the reset moved since then"
+        if "timings" in self.transcript.request:
+            text += "; TIMINGS, seconds and pages per 20 calls: " + ", ".join(
+                f"{part[-1][0]:.0f} {sum(count for _, count in part)}"
+                for part in (self.timings[i:i + 20] for i in range(0, len(self.timings), 20)))
+            final = self.windows()
+            text += (f"; {len(final)} windows, together {sum(final.values())}%; known after every 25 calls, "
+                     "as windows, together, largest error: ") + ", ".join(
+                f"{len(known)} {sum(known.values())} {max(final[key] - known.get(key, 0) for key in final)}"
+                for known in self.known)
+            text += "; average ms per request: " + ", ".join(
+                f"{kind} {sum(took) / len(took):.0f}, last 100 {sum(took[-100:]) / len(took[-100:]):.0f}"
+                for kind, took in self.transcript.took.items())
+            text += "; the last sessions, as calls from-to (number), pages, bookmarks, largest page: "
+            text += ", ".join(
+                f"{session.calls[0]}-{session.calls[-1]} ({len(session.calls)}) {session.pages} "
+                f"{len(session.marks)} {session.size // 1000}k" + " without status lines" * session.lines
+                for session in sorted((session for session in self.sessions if session.calls),
+                                      key=lambda session: -session.calls[-1])[:6])
         return text
 
 
