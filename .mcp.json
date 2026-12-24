@@ -16,7 +16,8 @@
         "WINDOW_ENDS": "3",
         "IGNORE_MINUTES": "10",
         "WINDOWS_PER_WEEK": "8.7",
-        "DATA_BRANCH": "data"
+        "DATA_BRANCH": "data",
+        "TIMEZONE": "UTC"
       }
     }
   }

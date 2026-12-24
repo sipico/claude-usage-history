@@ -42,6 +42,7 @@ The settings are in .mcp.json. The user's message goes first: "a complete look",
 
 The figures go to ~/claude-usage-history.csv (or $CLAUDE_USAGE_HISTORY):
 time,five_hour_pct,five_hour_reset,seven_day_pct,seven_day_reset
+Next to it comes a picture of the week, from claude-usage-graph.py.
 """
 import hashlib
 import json
@@ -76,6 +77,7 @@ COARSE = max(STEP, setting("STOP_BELOW", 10, 1))  # stop when no two differ this
 ENDS = setting("WINDOW_ENDS", 3, 1)  # read the end of a window if this many points can be missing there
 SHORT = setting("IGNORE_MINUTES", 10, 0) * 60  # seconds between figures that are too short to matter
 POINT = setting("WINDOWS_PER_WEEK", 8.7, 1)  # full 5-hour windows that use up the weekly limit
+ZONE = os.environ.get("TIMEZONE") or "UTC"  # for the picture
 
 # How Claude's limits work.
 WEEK, WINDOW = timedelta(days=7), timedelta(hours=5)
@@ -317,6 +319,18 @@ def git(*arguments, text=""):
                           capture_output=True, text=True, timeout=30, env={**os.environ, **author}).stdout
 
 
+def draw():
+    """Draw the week that is in the file, and return what to say about it."""
+    picture = OUTPUT.with_suffix(".png")
+    try:
+        subprocess.run([sys.executable, Path(__file__).with_name("claude-usage-graph.py"), OUTPUT, picture,
+                        "--timezone", ZONE], check=True, capture_output=True, text=True, timeout=60)
+        return f"; graph: {picture}"
+    except (OSError, subprocess.SubprocessError) as error:  # the figures are there all the same
+        said = (getattr(error, "stderr", "") or str(error)).strip().splitlines()
+        return f"; no graph: {said[-1][:150]}"
+
+
 class Archive:
     """The weeks that were collected before, on a branch of their own."""
 
@@ -491,7 +505,7 @@ class Collector:
         remark = self.archive.remarks.get(name[:10])
         return (f"ALL DONE, week {week[0]:%Y-%m-%d %H:%M} to {week[1]:%Y-%m-%d %H:%M} UTC: "
                 f"{text.count(chr(10)) - 1} rows, saved by an earlier {'quick look' if QUICK in name else 'run'}; "
-                f"file: {OUTPUT}" + (f"; NOTE: {remark}" if remark else ""))
+                f"file: {OUTPUT}{draw()}" + (f"; NOTE: {remark}" if remark else ""))
 
     def check_room(self):
         """Stop before the start if earlier runs left too little of the hourly limit.
@@ -900,7 +914,7 @@ class Collector:
                 f"missing: {', '.join(failed) or 'none'}; check {check}; "
                 f"{self.pages} pages, {self.calls} calls, {self.failures} failures, "
                 f"{time.time() - self.began:.0f} s; "
-                f"{kept}; file: {OUTPUT}" + "".join(f"; NOTE: {problem}" for problem in PROBLEMS))
+                f"{kept}; file: {OUTPUT}{draw()}" + "".join(f"; NOTE: {problem}" for problem in PROBLEMS))
         if self.validation:
             text += "; as the yardstick: " + (
                 "not saved" if not self.saving
