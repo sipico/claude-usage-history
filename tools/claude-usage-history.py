@@ -36,7 +36,8 @@ The limits count for the whole account, so sessions of the same time show the sa
 figures. A quick look therefore reads only where two known figures that follow each
 other differ too much, and stops when no large difference is left, see gaps().
 
-The settings are in .mcp.json. The user's message goes first: "a complete look", "a fresh look", "use the saved data", "do not save it".
+The settings are in .mcp.json, and README.md explains them. The user's message goes
+first: "a complete look", "a fresh look", "use the saved data", "do not save it".
 
 "Right now" reads only the newest figures, from this session or the one used last.
 
@@ -69,7 +70,7 @@ def setting(name, default, least):
         return default
 
 
-# Settings: change these in .mcp.json, not here.
+# Settings: change these in .mcp.json, not here. README.md explains them.
 OUTPUT = Path(os.environ.get("CLAUDE_USAGE_HISTORY") or Path.home() / "claude-usage-history.csv")
 BRANCH = os.environ.get("DATA_BRANCH") or "data"  # where the weeks are kept
 STEP = setting("READ_FROM", 3, 1)  # read between figures that differ this many points
